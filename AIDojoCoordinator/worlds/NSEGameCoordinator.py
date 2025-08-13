@@ -922,6 +922,28 @@ class NSGCoordinator(GameCoordinator):
         self._agent_fw_rules = {}
         return True
 
+    async def reset_keep_layout(self)->bool:
+        """
+        Function to reset the state of the game
+        and prepare for a new episode
+        """
+        # write all steps in the episode replay buffer in the file
+        self.logger.info('--- Reseting NSG Environment to its initial state ---')
+        
+        # This method doesn't allow the IP to be changed. 
+        # This is to ensure MAML agent can run several times in same network layout.
+
+        # # change IPs if needed
+        # if self.task_config.get_use_dynamic_addresses():
+        #     self._create_new_network_mapping()
+
+        # reset self._data to orignal state
+        self._data = copy.deepcopy(self._data_original)
+        # reset self._data_content to orignal state
+        self._firewall = copy.deepcopy(self._firewall)
+        self._fw_blocks = {}
+        return True
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="NetSecGame Coordinator Server Author: Ondrej Lukas ondrej.lukas@aic.fel.cvut.cz",

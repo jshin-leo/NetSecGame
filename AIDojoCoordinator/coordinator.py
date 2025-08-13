@@ -145,6 +145,7 @@ class GameCoordinator:
         self._tasks = set()
         self.shutdown_flag = asyncio.Event()
         self._reset_event = asyncio.Event()
+        self._reset_keep_layout_event = asyncio.Event()
         self._episode_end_event = asyncio.Event()
         self._episode_start_event = asyncio.Event()
         self._episode_rewards_condition = asyncio.Condition()
@@ -396,6 +397,9 @@ class GameCoordinator:
         # start episode rewards task
         self._spawn_task(self._reset_game)
 
+        # start layout-preserving reset
+        self._spawn_task(self._reset_game_keep_layout)
+
         # start action processing task
         self._spawn_task(self.run_game)
         
@@ -436,6 +440,9 @@ class GameCoordinator:
                     case ActionType.ResetGame:
                         self.logger.debug(f"About agent {agent_addr}. Start processing of ActionType.ResetGame by {agent_addr}")
                         self._spawn_task(self._process_reset_game_action, agent_addr, action)
+                    case ActionType.ResetGameKeepLayout:
+                        self.logger.debug(f"Start processing of ActionType.ResetGameKeepLayout by {agent_addr}")
+                        self._spawn_task(self._process_reset_game_keep_layout_action, agent_addr, action)
                     case ActionType.ExfiltrateData | ActionType.FindData | ActionType.ScanNetwork | ActionType.FindServices | ActionType.ExploitService:
                         self.logger.debug(f"About agent {agent_addr}. Start processing of {action.type} by {agent_addr}")
                         self._spawn_task(self._process_game_action, agent_addr, action)
@@ -553,6 +560,46 @@ class GameCoordinator:
                 # all agents want reset - reset the world
                 self.logger.debug(f"All agents requested reset, setting the event")
                 self._reset_event.set()
+        
+        # wait until reset is done
+        async with self._reset_done_condition:
+            await self._reset_done_condition.wait()
+        # # make sure there is still enough players to play.
+        await self._episode_start_event.wait()
+        async with self._agents_lock:
+            output_message_dict = {
+                "to_agent": agent_addr,
+                "status": str(GameStatus.RESET_DONE),
+                "observation": observation_as_dict(self._agent_observations[agent_addr]),
+                "message": {
+                            "message": "Resetting Game and starting again.",
+                            "max_steps": self._steps_limit_per_role[self.agents[agent_addr][1]],
+                            "goal_description": self._goal_description_per_role[self.agents[agent_addr][1]],
+                            "configuration_hash": self._CONFIG_FILE_HASH
+                            },
+            }
+            # extend the message with last trajectory
+            if "request_trajectory" in reset_action.parameters and reset_action.parameters["request_trajectory"]:
+                output_message_dict["message"]["last_trajectory"] = self._agent_trajectories[agent_addr]
+            self._agent_trajectories[agent_addr] = self._reset_trajectory(agent_addr)
+        response_msg_json = self.convert_msg_dict_to_json(output_message_dict)
+        await self._agent_response_queues[agent_addr].put(response_msg_json)
+
+    async def _process_reset_game_keep_layout_action(self, agent_addr: tuple, reset_action:Action)->None:
+        """
+        Method for processing Action of type ActionType.ResetGameKeepLayout
+        Inputs: 
+            -   agent_addr (tuple)
+        Outputs: None
+        """
+        self.logger.debug("Beginning the _process_reset_game_keep_layout_action.")
+        async with self._reset_lock:
+             # add reset request for this agent
+            self._reset_requests[agent_addr] = True
+            if all(self._reset_requests.values()):
+                # all agents want reset - reset the world
+                self.logger.debug(f"All agents requested reset, setting the event")
+                self._reset_keep_layout_event.set()
         
         # wait until reset is done
         async with self._reset_done_condition:
@@ -737,6 +784,47 @@ class GameCoordinator:
                 self._reset_done_condition.notify_all()
         self.logger.info("\tReset game task stopped.")
     
+    async def _reset_game_keep_layout(self):
+        """Task that waits for all agents to request resets"""
+        self.logger.debug("Starting task for game reset handelling.")
+        while not self.shutdown_flag.is_set():
+            # wait until episode is finished by all agents
+            done, pending = await asyncio.wait(
+               [asyncio.create_task(self._reset_keep_layout_event.wait()), 
+                asyncio.create_task(self.shutdown_flag.wait())],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+             # Check if shutdown_flag was set
+            if self.shutdown_flag.is_set():
+                self.logger.debug("\tExiting reset_game task.")
+                break
+            # wait until episode is finished by all agents
+            self.logger.info("Resetting game to initial state.")
+            await self.reset_keep_layout()
+            for agent in self.agents:
+                if self.task_config.get_store_trajectories():
+                    async with self._agents_lock:
+                        self._store_trajectory_to_file(agent)
+                self.logger.debug(f"Resetting agent {agent}")
+                new_state = await self.reset_agent(agent, self.agents[agent][1], self._agent_starting_position[agent])
+                new_observation = Observation(new_state, 0, False, {})
+                async with self._agents_lock:
+                    self._agent_states[agent] = new_state
+                    self._agent_observations[agent] = new_observation
+                    self._episode_ends[agent] = False
+                    self._reset_requests[agent] = False
+                    self._agent_rewards[agent] = 0
+                    self._agent_steps[agent] = 0
+                    if self.agents[agent][1].lower() == "attacker":
+                        self._agent_status[agent] = AgentStatus.PlayingWithTimeout
+                    else:
+                        self._agent_status[agent] = AgentStatus.Playing
+            self._reset_keep_layout_event.clear()  
+            # notify all waiting agents
+            async with self._reset_done_condition:
+                self._reset_done_condition.notify_all()
+        self.logger.info("\tReset game task stopped.")
+
     def _initialize_new_player(self, agent_addr:tuple, agent_current_state:GameState) -> Observation:
         """
         Method to initialize new player upon joining the game.
